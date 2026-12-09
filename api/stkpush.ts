@@ -1,7 +1,9 @@
 
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { createClient } from "@supabase/supabase-js";
-import { randomUUID } from "node:crypto";
+
+const PAYWAVE_URL =
+  `${process.env.PAYWAVE_API_URL}/v1/stkpush`;
 
 function normalizePhone(phone: string): string | null {
   let cleaned = phone.replace(/[\s+-]/g, "");
@@ -26,7 +28,7 @@ export default async function handler(
   req: VercelRequest,
   res: VercelResponse
 ) {
-  // Reject unsupported methods before initializing services.
+  // Only allow POST requests
   if (req.method !== "POST") {
     return res.status(405).json({
       success: false,
@@ -34,33 +36,46 @@ export default async function handler(
     });
   }
 
-  let reference: string | null = null;
-
   try {
-    // Read environment variables at request time.
-    const SUPABASE_URL = process.env.SUPABASE_URL;
-    const SUPABASE_SERVICE_ROLE_KEY =
-      process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const { phone, amount, reference } = req.body;
 
-    const PAYWAVE_API_URL = process.env.PAYWAVE_API_URL;
-    const PAYWAVE_API_KEY = process.env.PAYWAVE_API_KEY;
-    const PAYWAVE_EMAIL = process.env.PAYWAVE_EMAIL;
-
-    // Validate configuration before creating clients.
-    if (
-      !SUPABASE_URL ||
-      !SUPABASE_SERVICE_ROLE_KEY ||
-      !PAYWAVE_API_URL ||
-      !PAYWAVE_API_KEY ||
-      !PAYWAVE_EMAIL
-    ) {
-      console.error("Missing payment environment variables", {
-        supabaseUrl: !!SUPABASE_URL,
-        supabaseServiceKey: !!SUPABASE_SERVICE_ROLE_KEY,
-        paywaveUrl: !!PAYWAVE_API_URL,
-        paywaveKey: !!PAYWAVE_API_KEY,
-        paywaveEmail: !!PAYWAVE_EMAIL,
+    // Validate required fields
+    if (!phone || !amount || !reference) {
+      return res.status(400).json({
+        success: false,
+        message: "Phone, amount and reference are required",
       });
+    }
+
+    // Validate amount
+    const paymentAmount = Number(amount);
+
+    if (
+      !Number.isSafeInteger(paymentAmount) ||
+      paymentAmount < 1
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Amount must be a whole number greater than zero",
+      });
+    }
+
+    // Normalize and validate phone number
+    const msisdn = normalizePhone(String(phone));
+
+    if (!msisdn) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid Kenyan phone number",
+      });
+    }
+
+    // Original Paywave credentials check
+    const apiKey = process.env.PAYWAVE_API_KEY;
+    const email = process.env.PAYWAVE_EMAIL;
+
+    if (!apiKey || !email || !process.env.PAYWAVE_API_URL) {
+      console.error("Paywave environment variables missing");
 
       return res.status(500).json({
         success: false,
@@ -68,10 +83,32 @@ export default async function handler(
       });
     }
 
-    // Initialize Supabase only after configuration is validated.
+    // ------------------------------------------------
+    // SUPABASE DATABASE ADDITION
+    // ------------------------------------------------
+
+    const supabaseUrl =
+      process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL;
+
+    const serviceRoleKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    if (!supabaseUrl || !serviceRoleKey) {
+      console.error("Supabase database configuration missing", {
+        supabaseUrl: !!supabaseUrl,
+        serviceRoleKey: !!serviceRoleKey,
+      });
+
+      return res.status(500).json({
+        success: false,
+        message: "Database service is not configured",
+      });
+    }
+
     const supabaseAdmin = createClient(
-      SUPABASE_URL,
-      SUPABASE_SERVICE_ROLE_KEY,
+      supabaseUrl,
+      serviceRoleKey,
       {
         auth: {
           persistSession: false,
@@ -80,10 +117,7 @@ export default async function handler(
       }
     );
 
-    const PAYWAVE_URL =
-      `${PAYWAVE_API_URL.replace(/\/+$/, "")}/v1/stkpush`;
-
-    // Authenticate requesting user.
+    // Authenticate the logged-in user
     const authorization = req.headers.authorization;
 
     if (!authorization?.startsWith("Bearer ")) {
@@ -101,78 +135,49 @@ export default async function handler(
     } = await supabaseAdmin.auth.getUser(accessToken);
 
     if (authError || !user) {
+      console.error("User authentication failed:", authError);
+
       return res.status(401).json({
         success: false,
         message: "Invalid or expired session",
       });
     }
 
-    // Validate request body.
-    const { phone, amount } = req.body ?? {};
-
-    if (!phone || amount == null) {
-      return res.status(400).json({
-        success: false,
-        message: "Phone and amount are required",
-      });
-    }
-
-    const paymentAmount = Number(amount);
-
-    if (
-      !Number.isSafeInteger(paymentAmount) ||
-      paymentAmount < 1
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Amount must be a whole number greater than zero",
-      });
-    }
-
-    const msisdn = normalizePhone(String(phone));
-
-    if (!msisdn) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid Kenyan phone number",
-      });
-    }
-
-    // Generate unique server-controlled transaction reference.
-    reference = `USH-${randomUUID()}`;
-
-    // Record transaction before initiating payment.
+    // Insert pending transaction BEFORE STK Push
     const { error: insertError } = await supabaseAdmin
       .from("paywave_topups")
       .insert({
         user_id: user.id,
-        reference,
+        reference: String(reference),
         amount: paymentAmount,
         phone: msisdn,
         status: "pending",
       });
 
     if (insertError) {
-      console.error("Top-up insertion failed:", insertError);
+      console.error("Top-up database insertion failed:", insertError);
 
       return res.status(500).json({
         success: false,
-        message: "Could not create payment transaction",
+        message: "Could not save payment transaction",
       });
     }
 
-    // Initiate Paywave Express STK Push.
+    // ------------------------------------------------
+    // ORIGINAL WORKING PAYWAVE STK PUSH
+    // ------------------------------------------------
+
     const response = await fetch(PAYWAVE_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        api_key: PAYWAVE_API_KEY,
-        email: PAYWAVE_EMAIL,
+        api_key: apiKey,
+        email,
         amount: String(paymentAmount),
         msisdn,
-        reference,
+        reference: String(reference),
       }),
       signal: AbortSignal.timeout(25000),
     });
@@ -187,8 +192,10 @@ export default async function handler(
       result = { message: responseText };
     }
 
-    // Handle HTTP-level rejection from Paywave.
+    // If Paywave rejects the request
     if (!response.ok) {
+      console.error("Paywave rejected STK request:", result);
+
       const { error: updateError } = await supabaseAdmin
         .from("paywave_topups")
         .update({
@@ -197,25 +204,23 @@ export default async function handler(
           provider_response: result,
           updated_at: new Date().toISOString(),
         })
-        .eq("reference", reference)
-        .eq("status", "pending");
+        .eq("reference", String(reference))
+        .eq("user_id", user.id);
 
       if (updateError) {
-        console.error("Failed to update rejected transaction:", updateError);
+        console.error("Could not update failed transaction:", updateError);
       }
-
-      console.error("Paywave rejected STK request:", result);
 
       return res.status(502).json({
         success: false,
         message: "STK Push request was rejected",
-        reference,
         data: result,
       });
     }
 
-    // Preserve the original working version's HTTP success handling.
-    // Do not assume Paywave always returns the same response fields.
+    // Save successful HTTP response from Paywave.
+    // Keep status pending until the payment callback confirms payment.
+
     const { error: updateError } = await supabaseAdmin
       .from("paywave_topups")
       .update({
@@ -228,7 +233,8 @@ export default async function handler(
         provider_response: result,
         updated_at: new Date().toISOString(),
       })
-      .eq("reference", reference);
+      .eq("reference", String(reference))
+      .eq("user_id", user.id);
 
     if (updateError) {
       console.error(
@@ -237,25 +243,20 @@ export default async function handler(
       );
     }
 
+    // Original successful response, with transaction reference added
     return res.status(200).json({
       success: true,
       message: "STK Push request submitted",
       reference,
-      transactionId:
-        result?.transaction_request_id ?? null,
       data: result,
     });
 
   } catch (error) {
     console.error("STK Push error:", error);
 
-    // Do not mark uncertain requests as failed.
-    // Paywave might have received the request already.
-
     return res.status(500).json({
       success: false,
-      message: "Unable to confirm STK Push submission",
-      reference,
+      message: "Unable to initiate payment",
     });
   }
 }
