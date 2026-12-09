@@ -1,5 +1,6 @@
 
 import { useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { X, Plane, Eye, EyeOff, Loader2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { supabase } from "@/lib/supabase";
@@ -11,6 +12,8 @@ type AuthModalProps = {
   onClose: () => void;
   onModeChange: (mode: AuthMode) => void;
 };
+
+const PENDING_REFERRAL_KEY = "shabikia_pending_referral";
 
 export function AuthModal({
   mode,
@@ -27,6 +30,7 @@ export function AuthModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const navigate = useNavigate();
 
   const isRegister = mode === "register";
 
@@ -40,6 +44,37 @@ export function AuthModal({
     setPassword("");
     setConfirmPassword("");
     onModeChange(newMode);
+  };
+
+  // Apply a referral code saved during registration.
+  const applyPendingReferral = async () => {
+    const pendingCode = localStorage.getItem(PENDING_REFERRAL_KEY);
+
+    if (!pendingCode) return;
+
+    const { data, error } = await supabase.rpc(
+      "apply_referral_code",
+      {
+        p_code: pendingCode,
+      }
+    );
+
+    if (error) {
+      // Keep the code so it can be retried on the next login.
+      console.error("Could not apply referral code:", error.message);
+      return;
+    }
+
+    // Remove the pending code after a successful RPC response.
+    // A false response means the code was invalid, self-referral,
+    // or the account had already been referred.
+    if (data === true || data === false) {
+      localStorage.removeItem(PENDING_REFERRAL_KEY);
+    }
+
+    if (data === true) {
+      console.log("Referral successfully applied.");
+    }
   };
 
   // Normalize Kenyan phone numbers.
@@ -104,6 +139,24 @@ export function AuthModal({
 
     try {
       if (isRegister) {
+
+        // NEW: Capture referral code from registration URL.
+        // Example: https://yourdomain.com/?ref=SHB7K9M2PQ
+        const referralCode = new URLSearchParams(
+          window.location.search
+        )
+          .get("ref")
+          ?.trim()
+          .toUpperCase();
+
+        // Save referral code until the user is authenticated.
+        if (referralCode) {
+          localStorage.setItem(
+            PENDING_REFERRAL_KEY,
+            referralCode
+          );
+        }
+
         const { data, error: signUpError } =
           await supabase.auth.signUp({
             email: normalizedEmail,
@@ -119,15 +172,35 @@ export function AuthModal({
 
         if (signUpError) throw signUpError;
 
-        if (data.session) {
-          setSuccess("Account created successfully!");
-          setTimeout(onClose, 700);
-        } else {
+  if (data.session) {
+  // Apply referral immediately when registration
+  // creates an authenticated session.
+  await applyPendingReferral();
+
+  setSuccess("Account created successfully! Redirecting to the game...");
+
+  setTimeout(() => {
+    onClose();
+    navigate({ to: "/game" });
+  }, 700);
+} else {
+
+          // Email confirmation is enabled.
+          // Referral remains in localStorage until the user signs in.
+          const hasPendingReferral = !!localStorage.getItem(
+            PENDING_REFERRAL_KEY
+          );
+
           setSuccess(
-            "Account registration started. Check your email for a verification link if email confirmation is enabled."
+            "Account registration started. Check your email for a verification link if email confirmation is enabled." +
+            (hasPendingReferral
+              ? " Your referral will be applied after you verify your email and sign in."
+              : "")
           );
         }
+
       } else {
+
         const { error: loginError } =
           await supabase.auth.signInWithPassword({
             email: normalizedEmail,
@@ -136,9 +209,18 @@ export function AuthModal({
 
         if (loginError) throw loginError;
 
+        // NEW: Apply a referral saved during a previous
+        // registration that required email verification.
+        await applyPendingReferral();
+
         setSuccess("Signed in successfully!");
-        setTimeout(onClose, 500);
+
+        setTimeout(() => {
+          onClose();
+          navigate({ to: "/game" });
+        }, 500);
       }
+
     } catch (err) {
       const message =
         err instanceof Error
@@ -146,6 +228,7 @@ export function AuthModal({
           : "Something went wrong.";
 
       setError(message);
+
     } finally {
       setLoading(false);
     }
@@ -189,6 +272,7 @@ export function AuthModal({
           </button>
 
           <div className="px-6 pb-7 pt-8 sm:px-8">
+
             {/* Branding */}
             <div className="mb-7 text-center">
               <span className="mx-auto mb-4 grid size-12 place-items-center rounded-xl bg-[image:var(--gradient-red)] red-glow">
@@ -238,6 +322,7 @@ export function AuthModal({
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4">
+
               {isRegister && (
                 <>
                   {/* Username */}
@@ -245,6 +330,7 @@ export function AuthModal({
                     <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                       Username
                     </label>
+
                     <input
                       type="text"
                       autoComplete="username"
@@ -262,6 +348,7 @@ export function AuthModal({
                     <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                       Email Address
                     </label>
+
                     <input
                       type="email"
                       autoComplete="email"
@@ -278,15 +365,17 @@ export function AuthModal({
                     <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                       Phone Number
                     </label>
+
                     <input
                       type="tel"
                       autoComplete="tel"
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
-                      placeholder="0712345678 or +254712345678"
+                      placeholder="Enter your phone number"
                       className={inputClass}
                       required
                     />
+
                     <p className="mt-1.5 text-[10px] text-muted-foreground">
                       Enter your Kenyan number starting with 07 or +254.
                     </p>
@@ -300,6 +389,7 @@ export function AuthModal({
                   <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                     Email Address
                   </label>
+
                   <input
                     type="email"
                     autoComplete="email"

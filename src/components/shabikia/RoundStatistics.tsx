@@ -22,7 +22,7 @@ export function RoundStatistics({
 
   const cards = [
     { icon: Users, label: "Players", value: players.toLocaleString() },
-    { icon: Layers, label: "Demo Bets", value: KSH0(potBets) },
+    { icon: Layers, label: "Bets", value: KSH0(potBets) },
     { icon: Flame, label: "Highest Multiplier", value: highest ? `${highest.toFixed(2)}x` : "—" },
     { icon: BarChart3, label: "Average Multiplier", value: avg ? `${avg.toFixed(2)}x` : "—" },
     { icon: TrendingUp, label: "Last Crash", value: last ? `${last.toFixed(2)}x` : "—" },

@@ -1,5 +1,6 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { supabase } from "@/lib/supabase";
 import {
   drawCrashPoint,
   maskedPhone,
@@ -11,9 +12,9 @@ import {
   type RoundResult,
 } from "@/lib/shabikia";
 
-const START_BALANCE = 10000;
+const START_BALANCE = 0;
 const COUNTDOWN_MS = 4000;
-const CRASH_HOLD_MS = 3200;
+const CRASH_HOLD_MS = 1200;
 
 let uid = 0;
 const nextId = () => `e${++uid}`;
@@ -30,6 +31,32 @@ type BetsState = {
   slot2: BetSlot;
 };
 
+type CancelledBet = {
+  id: string;
+  slot: "slot1" | "slot2";
+  amount: number;
+  cancelledAt: number;
+};
+
+type SavedGame = {
+  balance: number;
+  bets: BetsState;
+  phase: Phase;
+  multiplier: number;
+  countdown: number;
+  roundNumber: number;
+  crashPoint: number;
+  crashPointRound?: number | null;
+  phaseStartedAt: number | null;
+  phaseEndsAt: number | null;
+  bet1Amount: number;
+  bet2Amount: number;
+  history: BetRecord[];
+  results: RoundResult[];
+  cancelledBets: CancelledBet[];
+  pendingWalletSync: boolean;
+};
+
 const emptySlot = (): BetSlot => ({
   activeBet: null,
   queuedBet: null,
@@ -42,6 +69,13 @@ const emptyBets = (): BetsState => ({
   slot2: emptySlot(),
 });
 
+const isValidBets = (value: any): value is BetsState =>
+  value &&
+  value.slot1 &&
+  value.slot2 &&
+  typeof value.slot1 === "object" &&
+  typeof value.slot2 === "object";
+
 export function useCrashGame() {
   const [phase, setPhase] = useState<Phase>("starting");
   const [multiplier, setMultiplier] = useState(1);
@@ -49,22 +83,26 @@ export function useCrashGame() {
   const [roundNumber, setRoundNumber] = useState(48291);
   const [crashPoint, setCrashPoint] = useState(2);
 
-  const [balance, setBalance] = useState(START_BALANCE);
+  // Wait for the authenticated wallet and local game state to load.
+  const [hydrated, setHydrated] = useState(false);
+  const [balance, setBalance] = useState(0);
 
-  // Independent bet amount configuration
   const [bet1Amount, setBet1Amount] = useState(100);
   const [bet2Amount, setBet2Amount] = useState(100);
 
-  // Independent betting slots
   const [bets, setBets] = useState<BetsState>(emptyBets());
-
   const [history, setHistory] = useState<BetRecord[]>([]);
   const [results, setResults] = useState<RoundResult[]>([]);
+  const [cancelledBets, setCancelledBets] = useState<CancelledBet[]>([]);
+
   const [feed, setFeed] = useState<FeedEvent[]>([]);
   const [players, setPlayers] = useState(1284);
   const [potBets, setPotBets] = useState(184500);
 
-  // Keep refs synchronized for game-loop callbacks
+  // Persisted timing allows the same round to continue after refresh.
+  const [phaseStartedAt, setPhaseStartedAt] = useState<number | null>(null);
+  const [phaseEndsAt, setPhaseEndsAt] = useState<number | null>(null);
+
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
 
@@ -77,7 +115,24 @@ export function useCrashGame() {
   const roundRef = useRef(roundNumber);
   roundRef.current = roundNumber;
 
-  // Update both slots safely
+  const phaseStartedAtRef = useRef(phaseStartedAt);
+  phaseStartedAtRef.current = phaseStartedAt;
+
+  const phaseEndsAtRef = useRef(phaseEndsAt);
+  phaseEndsAtRef.current = phaseEndsAt;
+
+  // Prevent bets for the current round after its countdown deadline.
+  const betsLockedRef = useRef(false);
+  const crashPointRoundRef = useRef<number | null>(null);
+
+  const userIdRef = useRef<string | null>(null);
+  const storageKeyRef = useRef<string | null>(null);
+  const restoredRef = useRef(false);
+  const pendingWalletSyncRef = useRef(false);
+
+  // Serialize wallet writes so an older balance cannot overwrite a newer one.
+  const walletWriteRef = useRef<Promise<void>>(Promise.resolve());
+
   const updateBets = useCallback(
     (updater: (current: BetsState) => BetsState) => {
       const next = updater(betsRef.current);
@@ -87,10 +142,239 @@ export function useCrashGame() {
     []
   );
 
-  /* Settle all remaining active bets when the round crashes */
+  const changeBalance = useCallback((next: number) => {
+    balanceRef.current = next;
+    setBalance(next);
+  }, []);
+
+  /* -------------------------------------------------------
+     AUTHENTICATED WALLET AND LOCAL GAME RESTORATION
+  ------------------------------------------------------- */
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadGame = async () => {
+      try {
+        const {
+          data: { user },
+          error: authError,
+        } = await supabase.auth.getUser();
+
+        if (authError) throw authError;
+        if (!user) {
+          throw new Error("You must be signed in to play.");
+        }
+
+        if (cancelled) return;
+
+        userIdRef.current = user.id;
+        storageKeyRef.current = `crash-game:${user.id}`;
+
+        // Fetch the actual wallet balance from Supabase.
+        let { data: wallet, error: walletError } = await supabase
+          .from("crash_demo_wallets")
+          .select("balance")
+          .eq("user_id", user.id)
+          .maybeSingle();
+
+        if (walletError) throw walletError;
+
+        // Create the wallet only if this user does not have one.
+        if (!wallet) {
+          const { data: createdWallet, error: createError } =
+            await supabase
+              .from("crash_demo_wallets")
+              .insert({ user_id: user.id })
+              .select("balance")
+              .single();
+
+          if (createError) throw createError;
+          wallet = createdWallet;
+        }
+
+        if (cancelled) return;
+
+        const databaseBalance = Number(wallet.balance);
+
+        if (!Number.isFinite(databaseBalance)) {
+          throw new Error("Invalid wallet balance returned by database.");
+        }
+
+        const savedText = window.localStorage.getItem(
+          storageKeyRef.current
+        );
+
+        if (savedText) {
+          try {
+            const saved = JSON.parse(savedText) as SavedGame;
+
+            if (isValidBets(saved.bets)) {
+              restoredRef.current = true;
+
+              // Supabase is always the source of truth for wallet balance.
+              // LocalStorage is still used to restore the rest of the game state.
+              changeBalance(databaseBalance);
+
+              setBets(saved.bets);
+              betsRef.current = saved.bets;
+
+              setPhase(saved.phase ?? "starting");
+              setMultiplier(saved.multiplier ?? 1);
+              setCountdown(saved.countdown ?? 3);
+              setRoundNumber(saved.roundNumber ?? 48291);
+              setCrashPoint(saved.crashPoint ?? 2);
+              crashPointRoundRef.current = saved.crashPointRound ?? null;
+
+              setPhaseStartedAt(saved.phaseStartedAt ?? null);
+              phaseStartedAtRef.current = saved.phaseStartedAt ?? null;
+
+              setPhaseEndsAt(saved.phaseEndsAt ?? null);
+              phaseEndsAtRef.current = saved.phaseEndsAt ?? null;
+
+              setBet1Amount(saved.bet1Amount ?? 100);
+              setBet2Amount(saved.bet2Amount ?? 100);
+
+              setHistory(saved.history ?? []);
+              setResults(saved.results ?? []);
+              setCancelledBets(saved.cancelledBets ?? []);
+
+              // Do not restore or write a wallet balance from LocalStorage.
+              // The balance loaded above from Supabase remains authoritative.
+              pendingWalletSyncRef.current = false;
+            } else {
+              changeBalance(databaseBalance);
+            }
+          } catch (restoreError) {
+            console.error("Could not restore saved crash game:", restoreError);
+            changeBalance(databaseBalance);
+          }
+        } else {
+          changeBalance(databaseBalance);
+        }
+      } catch (error) {
+        console.error("Could not load crash game:", error);
+      } finally {
+        if (!cancelled) setHydrated(true);
+      }
+    };
+
+    void loadGame();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [changeBalance]);
+
+  /* -------------------------------------------------------
+     LOCAL STORAGE PERSISTENCE
+  ------------------------------------------------------- */
+
+  useEffect(() => {
+    if (!hydrated || !storageKeyRef.current) return;
+
+    const saved: SavedGame = {
+      balance,
+      bets,
+      phase,
+      multiplier,
+      countdown,
+      roundNumber,
+      crashPoint,
+      crashPointRound: crashPointRoundRef.current,
+      phaseStartedAt,
+      phaseEndsAt,
+      bet1Amount,
+      bet2Amount,
+      history,
+      results,
+      cancelledBets,
+      pendingWalletSync: pendingWalletSyncRef.current,
+    };
+
+    try {
+      window.localStorage.setItem(
+        storageKeyRef.current,
+        JSON.stringify(saved)
+      );
+    } catch (error) {
+      console.error("Could not save crash game locally:", error);
+    }
+  }, [
+    hydrated,
+    balance,
+    bets,
+    phase,
+    multiplier,
+    countdown,
+    roundNumber,
+    crashPoint,
+    phaseStartedAt,
+    phaseEndsAt,
+    bet1Amount,
+    bet2Amount,
+    history,
+    results,
+    cancelledBets,
+  ]);
+
+  /* -------------------------------------------------------
+     SAVE FINAL WALLET BALANCE TO SUPABASE
+  ------------------------------------------------------- */
+
+  const persistFinalBalance = useCallback((finalBalance: number) => {
+    const userId = userIdRef.current;
+    if (!userId) return;
+
+    pendingWalletSyncRef.current = true;
+
+    // Immediately save a retry marker locally.
+    const key = storageKeyRef.current;
+
+    if (key) {
+      try {
+        const previous = window.localStorage.getItem(key);
+        const saved = previous ? JSON.parse(previous) : {};
+
+        window.localStorage.setItem(
+          key,
+          JSON.stringify({
+            ...saved,
+            balance: finalBalance,
+            pendingWalletSync: true,
+          })
+        );
+      } catch (error) {
+        console.error("Could not save pending wallet update:", error);
+      }
+    }
+
+    walletWriteRef.current = walletWriteRef.current
+      .then(async () => {
+        const { error } = await supabase
+          .from("crash_demo_wallets")
+          .update({
+            balance: finalBalance,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("user_id", userId);
+
+        if (error) throw error;
+
+        pendingWalletSyncRef.current = false;
+      })
+      .catch((error) => {
+        console.error("Could not save final wallet balance:", error);
+        // The local pendingWalletSync flag remains true.
+      });
+  }, []);
+
+  /* -------------------------------------------------------
+     SETTLE ACTIVE BETS WHEN THE PLANE CRASHES
+  ------------------------------------------------------- */
+
   const settleLoss = useCallback(() => {
     const current = betsRef.current;
-
     const losses: BetRecord[] = [];
 
     (["slot1", "slot2"] as const).forEach((slot) => {
@@ -109,6 +393,10 @@ export function useCrashGame() {
 
     if (losses.length > 0) {
       setHistory((h) => [...losses, ...h]);
+
+      // Stakes were already deducted when the bets were placed.
+      // Commit the resulting balance after the loss settlement.
+      persistFinalBalance(balanceRef.current);
     }
 
     updateBets((current) => ({
@@ -122,18 +410,220 @@ export function useCrashGame() {
         activeBet: null,
       },
     }));
-  }, [updateBets]);
+  }, [persistFinalBalance, updateBets]);
 
-  /* Main game loop */
+  /* -------------------------------------------------------
+     MAIN GAME LOOP - RESTORES THE CURRENT ROUND
+  ------------------------------------------------------- */
+
   useEffect(() => {
-    let raf = 0;
-    let timer: ReturnType<typeof setTimeout>;
-    let tick: ReturnType<typeof setInterval>;
+    if (!hydrated) return;
 
-    const startCountdown = () => {
+    let raf = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let tick: ReturnType<typeof setInterval> | undefined;
+    let disposed = false;
+
+    const finishRound = (point: number) => {
+      if (disposed || phaseRef.current === "crashed") return;
+
+      setMultiplier(point);
+      setPhase("crashed");
+
+      const holdUntil = Date.now() + CRASH_HOLD_MS;
+      setPhaseEndsAt(holdUntil);
+      phaseEndsAtRef.current = holdUntil;
+
+      settleLoss();
+
+      setResults((r) =>
+        [
+          {
+            id: roundId(roundRef.current),
+            multiplier: point,
+            players: 900 + Math.floor(Math.random() * 900),
+            bets: 80000 + Math.floor(Math.random() * 260000),
+          },
+          ...r,
+        ].slice(0, 14)
+      );
+
+      timer = setTimeout(() => {
+        if (disposed) return;
+
+        setRoundNumber((n) => n + 1);
+        void startCountdown();
+      }, CRASH_HOLD_MS);
+    };
+
+    const fly = (point: number, originalStartTime?: number) => {
+      if (disposed) return;
+
+      const startedAt = originalStartTime ?? Date.now();
+
+      setPhase("flying");
+      setPhaseStartedAt(startedAt);
+      phaseStartedAtRef.current = startedAt;
+      setPhaseEndsAt(null);
+      phaseEndsAtRef.current = null;
+
+      const step = () => {
+        if (disposed) return;
+
+        const elapsed = (Date.now() - startedAt) / 1000;
+
+        const m =
+          Math.floor((1 + (elapsed / 15) * 1.11 + Number.EPSILON) * 100) / 100;
+
+        if (m >= point) {
+          finishRound(point);
+          return;
+        }
+
+        setMultiplier(m);
+        raf = requestAnimationFrame(step);
+      };
+
+      step();
+    };
+
+    const scheduleFlight = (deadline: number) => {
+      const updateCountdown = () => {
+        const remaining = Math.max(0, deadline - Date.now());
+        setCountdown(Math.ceil(remaining / 1000));
+      };
+
+      updateCountdown();
+
+      tick = setInterval(updateCountdown, 200);
+
+      const remaining = Math.max(0, deadline - Date.now());
+
+      timer = setTimeout(async () => {
+        if (disposed) return;
+
+        if (tick) clearInterval(tick);
+
+        setCountdown(0);
+
+        // Lock current-round betting before reading the final bet state.
+        betsLockedRef.current = true;
+
+        // Promote queued bets and capture the final accepted bets.
+        const currentBets = betsRef.current;
+        const finalBets: BetsState = {
+          slot1: {
+            ...currentBets.slot1,
+            activeBet:
+              currentBets.slot1.queuedBet ?? currentBets.slot1.activeBet,
+            queuedBet: null,
+          },
+          slot2: {
+            ...currentBets.slot2,
+            activeBet:
+              currentBets.slot2.queuedBet ?? currentBets.slot2.activeBet,
+            queuedBet: null,
+          },
+        };
+
+        betsRef.current = finalBets;
+        setBets(finalBets);
+
+        // Persist the final bets and current balance synchronously before
+        // drawCrashPoint reads the game state from localStorage.
+        const storageKey = storageKeyRef.current;
+
+        if (storageKey) {
+          try {
+            const previousText = window.localStorage.getItem(storageKey);
+            const previous = previousText ? JSON.parse(previousText) : {};
+
+            window.localStorage.setItem(
+              storageKey,
+              JSON.stringify({
+                ...previous,
+                balance: balanceRef.current,
+                bets: finalBets,
+                phase: "starting",
+                countdown: 0,
+                roundNumber: roundRef.current,
+              })
+            );
+          } catch (error) {
+            console.error("Could not save final bets before crashpoint generation:", error);
+          }
+        }
+
+        // If this round's crashpoint was already generated and saved,
+        // reuse it rather than generating a different one after a refresh.
+        if (crashPointRoundRef.current === roundRef.current) {
+          fly(crashPoint);
+          return;
+        }
+
+        let point: number;
+
+        try {
+          point = await drawCrashPoint();
+        } catch (error) {
+          console.error("Unable to load crash point:", error);
+
+          if (!disposed) {
+            timer = setTimeout(() => {
+              void scheduleFlight(Date.now());
+            }, 3000);
+          }
+
+          return;
+        }
+
+        if (disposed) return;
+
+        setCrashPoint(point);
+        crashPointRoundRef.current = roundRef.current;
+
+        // Persist the generated crashpoint against this round before flight.
+        if (storageKey) {
+          try {
+            const previousText = window.localStorage.getItem(storageKey);
+            const previous = previousText ? JSON.parse(previousText) : {};
+
+            window.localStorage.setItem(
+              storageKey,
+              JSON.stringify({
+                ...previous,
+                balance: balanceRef.current,
+                bets: finalBets,
+                phase: "starting",
+                countdown: 0,
+                roundNumber: roundRef.current,
+                crashPoint: point,
+                crashPointRound: roundRef.current,
+              })
+            );
+          } catch (error) {
+            console.error("Could not save generated crashpoint:", error);
+          }
+        }
+
+        setPlayers(900 + Math.floor(Math.random() * 900));
+        setPotBets(80000 + Math.floor(Math.random() * 260000));
+
+        fly(point);
+      }, remaining);
+    };
+
+    const startCountdown = async () => {
+      if (disposed) return;
+
+      betsLockedRef.current = false;
+      crashPointRoundRef.current = null;
+
       setPhase("starting");
       setMultiplier(1);
       setCountdown(3);
+      setPhaseStartedAt(null);
+      phaseStartedAtRef.current = null;
 
       updateBets((current) => ({
         slot1: {
@@ -148,100 +638,58 @@ export function useCrashGame() {
         },
       }));
 
-      const point = drawCrashPoint();
-      setCrashPoint(point);
+      const deadline = Date.now() + COUNTDOWN_MS;
 
-      setPlayers(900 + Math.floor(Math.random() * 900));
-      setPotBets(80000 + Math.floor(Math.random() * 260000));
+      setPhaseEndsAt(deadline);
+      phaseEndsAtRef.current = deadline;
 
-      let c = 3;
-
-      tick = setInterval(() => {
-        c -= 1;
-        setCountdown(Math.max(c, 0));
-
-        if (c <= 0) {
-          clearInterval(tick);
-        }
-      }, 1000);
-
-      timer = setTimeout(() => {
-        clearInterval(tick);
-
-        // Promote queued bets independently into the next round
-        updateBets((current) => ({
-          slot1: {
-            ...current.slot1,
-            activeBet:
-              current.slot1.queuedBet ?? current.slot1.activeBet,
-            queuedBet: null,
-          },
-          slot2: {
-            ...current.slot2,
-            activeBet:
-              current.slot2.queuedBet ?? current.slot2.activeBet,
-            queuedBet: null,
-          },
-        }));
-
-        fly(point);
-      }, COUNTDOWN_MS);
+      scheduleFlight(deadline);
     };
 
-    const fly = (point: number) => {
-      setPhase("flying");
+    // Restore whichever stage the browser was in before refresh.
+    if (restoredRef.current) {
+      restoredRef.current = false;
 
-      const t0 = performance.now();
+      if (phaseRef.current === "flying") {
+        fly(
+          crashPoint,
+          phaseStartedAtRef.current ?? Date.now()
+        );
+      } else if (phaseRef.current === "crashed") {
+        const remaining = Math.max(
+          0,
+          (phaseEndsAtRef.current ?? Date.now()) - Date.now()
+        );
 
-      const step = (t: number) => {
-        const elapsed = (t - t0) / 1000;
-
-        const m =
-          Math.round(Math.pow(Math.E, 0.16 * elapsed) * 100) / 100;
-
-        if (m >= point) {
-          setMultiplier(point);
-          setPhase("crashed");
-
-          settleLoss();
-
-          setResults((r) =>
-            [
-              {
-                id: roundId(roundRef.current),
-                multiplier: point,
-                players: 900 + Math.floor(Math.random() * 900),
-                bets: 80000 + Math.floor(Math.random() * 260000),
-              },
-              ...r,
-            ].slice(0, 14)
-          );
-
-          timer = setTimeout(() => {
+        timer = setTimeout(() => {
+          if (!disposed) {
             setRoundNumber((n) => n + 1);
-            startCountdown();
-          }, CRASH_HOLD_MS);
-
-          return;
-        }
-
-        setMultiplier(m);
-        raf = requestAnimationFrame(step);
-      };
-
-      raf = requestAnimationFrame(step);
-    };
-
-    startCountdown();
+            void startCountdown();
+          }
+        }, remaining);
+      } else if (phaseRef.current === "starting" && phaseEndsAtRef.current) {
+        scheduleFlight(phaseEndsAtRef.current);
+      } else {
+        void startCountdown();
+      }
+    } else {
+      void startCountdown();
+    }
 
     return () => {
-      cancelAnimationFrame(raf);
-      clearTimeout(timer);
-      clearInterval(tick);
-    };
-  }, [settleLoss, updateBets]);
+      disposed = true;
 
-  /* Simulated live player feed */
+      cancelAnimationFrame(raf);
+
+      if (timer) clearTimeout(timer);
+      if (tick) clearInterval(tick);
+    };
+  }, [hydrated, settleLoss, updateBets]);
+
+  /* -------------------------------------------------------
+     SIMULATED LIVE PLAYER FEED
+  ------------------------------------------------------- */
+
   useEffect(() => {
     const id = setInterval(() => {
       const amount =
@@ -296,23 +744,31 @@ export function useCrashGame() {
     return () => clearInterval(id);
   }, []);
 
-  /* Place a bet in a specific slot */
+  /* -------------------------------------------------------
+     PLACE BET
+  ------------------------------------------------------- */
+
   const placeBetForSlot = useCallback(
     (slot: "slot1" | "slot2", amount: number) => {
       const current = betsRef.current[slot];
 
-      if (amount <= 0 || amount > balanceRef.current) return;
+      if (!hydrated || amount < 10 || amount > balanceRef.current) return;
 
-      // One bet per slot at a time
+      if (
+        phaseRef.current === "starting" &&
+        (betsLockedRef.current ||
+          (phaseEndsAtRef.current != null &&
+            Date.now() >= phaseEndsAtRef.current))
+      ) {
+        return;
+      }
+
       if (current.activeBet != null || current.queuedBet != null) return;
 
-      setBalance((b) => {
-        const next = b - amount;
-        balanceRef.current = next;
-        return next;
-      });
+      // Deduct locally. The wallet is committed after settlement.
+      changeBalance(balanceRef.current - amount);
 
-      const bet = {
+      const bet: BetSlot = {
         activeBet: phaseRef.current === "flying" ? null : amount,
         queuedBet: phaseRef.current === "flying" ? amount : null,
         cashedOutAt: null,
@@ -324,45 +780,60 @@ export function useCrashGame() {
         [slot]: bet,
       }));
     },
-    [updateBets]
+    [hydrated, changeBalance, updateBets]
   );
 
-  /* Bet button 1 */
   const placeBet1 = useCallback(() => {
     placeBetForSlot("slot1", bet1Amount);
   }, [placeBetForSlot, bet1Amount]);
 
-  /* Bet button 2 */
   const placeBet2 = useCallback(() => {
     placeBetForSlot("slot2", bet2Amount);
   }, [placeBetForSlot, bet2Amount]);
 
-  /* Cancel a bet in a specific slot */
+  /* -------------------------------------------------------
+     CANCEL BET
+  ------------------------------------------------------- */
+
   const cancelBetForSlot = useCallback(
     (slot: "slot1" | "slot2") => {
       const current = betsRef.current[slot];
-
       const amount = current.activeBet ?? current.queuedBet;
+
+      if (
+        phaseRef.current === "starting" &&
+        (betsLockedRef.current ||
+          (phaseEndsAtRef.current != null &&
+            Date.now() >= phaseEndsAtRef.current))
+      ) {
+        return;
+      }
 
       if (amount == null) return;
 
-      // Active bets cannot be cancelled once flying
+      // Active bets cannot be cancelled during flight.
       if (current.activeBet != null && phaseRef.current === "flying") {
         return;
       }
+
+      setCancelledBets((items) => [
+        {
+          id: nextId(),
+          slot,
+          amount,
+          cancelledAt: Date.now(),
+        },
+        ...items,
+      ]);
 
       updateBets((current) => ({
         ...current,
         [slot]: emptySlot(),
       }));
 
-      setBalance((b) => {
-        const next = b + amount;
-        balanceRef.current = next;
-        return next;
-      });
+      changeBalance(balanceRef.current + amount);
     },
-    [updateBets]
+    [changeBalance, updateBets]
   );
 
   const cancelBet1 = useCallback(() => {
@@ -373,7 +844,10 @@ export function useCrashGame() {
     cancelBetForSlot("slot2");
   }, [cancelBetForSlot]);
 
-  /* Cash out a specific slot independently */
+  /* -------------------------------------------------------
+     CASH OUT
+  ------------------------------------------------------- */
+
   const cashOutForSlot = useCallback(
     (slot: "slot1" | "slot2") => {
       const current = betsRef.current[slot];
@@ -392,7 +866,8 @@ export function useCrashGame() {
       const payout =
         Math.round(amount * cashoutMultiplier * 100) / 100;
 
-      // Mark this slot as cashed out without touching the other slot
+      const nextBalance = balanceRef.current + payout;
+
       updateBets((current) => ({
         ...current,
         [slot]: {
@@ -403,11 +878,7 @@ export function useCrashGame() {
         },
       }));
 
-      setBalance((b) => {
-        const next = b + payout;
-        balanceRef.current = next;
-        return next;
-      });
+      changeBalance(nextBalance);
 
       setHistory((h) => [
         {
@@ -419,8 +890,11 @@ export function useCrashGame() {
         },
         ...h,
       ]);
+
+      // Save the final wallet balance after this cashout.
+      persistFinalBalance(nextBalance);
     },
-    [multiplier, updateBets]
+    [multiplier, changeBalance, persistFinalBalance, updateBets]
   );
 
   const cashOut1 = useCallback(() => {
@@ -431,16 +905,14 @@ export function useCrashGame() {
     cashOutForSlot("slot2");
   }, [cashOutForSlot]);
 
-  /* Reset demo */
+  /* -------------------------------------------------------
+     RESET DEMO
+     Does not reset wallet or outstanding bets.
+  ------------------------------------------------------- */
+
   const resetDemo = useCallback(() => {
-    balanceRef.current = START_BALANCE;
-
-    setBalance(START_BALANCE);
-    setBets(emptyBets());
-
     setHistory([]);
     setResults([]);
-
     setBet1Amount(100);
     setBet2Amount(100);
   }, []);
@@ -465,13 +937,11 @@ export function useCrashGame() {
     roundNumber,
     balance,
 
-    // Independent amount configurations
     bet1Amount,
     setBet1Amount,
     bet2Amount,
     setBet2Amount,
 
-    // Slot 1
     activeBet1,
     queuedBet1,
     cashedOutAt1,
@@ -480,7 +950,6 @@ export function useCrashGame() {
     cancelBet1,
     cashOut1,
 
-    // Slot 2
     activeBet2,
     queuedBet2,
     cashedOutAt2,
@@ -489,7 +958,6 @@ export function useCrashGame() {
     cancelBet2,
     cashOut2,
 
-    // Shared game information
     history,
     results,
     feed,
@@ -498,7 +966,7 @@ export function useCrashGame() {
 
     resetDemo,
 
-    // Legacy aliases: preserve compatibility with older components
+    // Legacy aliases
     betAmount: bet1Amount,
     setBetAmount: setBet1Amount,
     activeBet: activeBet1,

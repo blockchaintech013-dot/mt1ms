@@ -41,7 +41,7 @@ export function BetHistory({ history }: { history: BetRecord[] }) {
         </table>
         {history.length === 0 && (
           <p className="py-3 text-xs text-muted-foreground">
-            No bets yet — place one to start your simulated history.
+            No bets yet — place one to start your history.
           </p>
         )}
       </div>

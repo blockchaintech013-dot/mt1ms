@@ -1,6 +1,6 @@
-import { useState } from "react";
-import { motion, AnimatePresence } from "motion/react";
-import { KSH0, multiplierTone, type RoundResult } from "@/lib/shabikia";
+
+import { motion } from "motion/react";
+import { multiplierTone, type RoundResult } from "@/lib/shabikia";
 
 const TONE: Record<string, string> = {
   low: "border-border bg-secondary text-muted-foreground",
@@ -10,52 +10,38 @@ const TONE: Record<string, string> = {
 };
 
 export function RecentResults({ results }: { results: RoundResult[] }) {
-  const [selected, setSelected] = useState<RoundResult | null>(null);
-
   return (
-    <section className="glass-card p-4">
-      <h2 className="font-display text-sm font-bold uppercase tracking-[0.2em]">Recent Results</h2>
-      <div className="mt-3 flex flex-wrap gap-2">
-        {results.length === 0 && (
-          <p className="text-xs text-muted-foreground">Waiting for the first flight to finish…</p>
-        )}
-        <AnimatePresence initial={false}>
-          {results.map((r) => (
-            <motion.button
-              key={r.id}
-              layout
-              initial={{ opacity: 0, scale: 0.7 }}
-              animate={{ opacity: 1, scale: 1 }}
-              onClick={() => setSelected(selected?.id === r.id ? null : r)}
-              className={`rounded-full border px-3 py-1 font-display text-xs font-bold tabular-nums transition-transform hover:scale-105 ${TONE[multiplierTone(r.multiplier)]}`}
-            >
-              {r.multiplier.toFixed(2)}x
-            </motion.button>
-          ))}
-        </AnimatePresence>
-      </div>
+    <section className="glass-card box-border w-full min-w-0 max-w-full overflow-hidden p-4">
+      <h2 className="font-display text-sm font-bold uppercase tracking-[0.2em]">
+        Recent Results
+      </h2>
 
-      <AnimatePresence>
-        {selected && (
+      <div className="mt-3 h-7 w-full min-w-0 max-w-full overflow-hidden">
+        {results.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            Scanning Flight...
+          </p>
+        ) : (
           <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
-            className="mt-3 overflow-hidden"
+            className="flex w-max max-w-none items-center gap-2"
+            animate={{ x: ["0%", "-50%"] }}
+            transition={{
+              duration: Math.max(results.length * 2, 15),
+              ease: "linear",
+              repeat: Infinity,
+            }}
           >
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-border bg-background/50 p-3 text-xs">
-              <p className="text-muted-foreground">Round</p>
-              <p className="text-right font-medium">{selected.id}</p>
-              <p className="text-muted-foreground">Crash multiplier</p>
-              <p className="text-right font-medium text-primary">{selected.multiplier.toFixed(2)}x</p>
-              <p className="text-muted-foreground">Simulated players</p>
-              <p className="text-right font-medium">{selected.players.toLocaleString()}</p>
-              <p className="text-muted-foreground">Simulated bets</p>
-              <p className="text-right font-medium">{KSH0(selected.bets)}</p>
-            </div>
+            {[...results, ...results].map((r, index) => (
+              <span
+                key={`${r.id}-${index}`}
+                className={`shrink-0 rounded-full border px-3 py-1 font-display text-xs font-bold tabular-nums ${TONE[multiplierTone(r.multiplier)]}`}
+              >
+                {r.multiplier.toFixed(2)}x
+              </span>
+            ))}
           </motion.div>
         )}
-      </AnimatePresence>
+      </div>
     </section>
   );
 }

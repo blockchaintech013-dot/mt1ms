@@ -34,24 +34,28 @@ export function Navbar() {
   const [transactionMode, setTransactionMode] =
     useState<TransactionMode | null>(null);
 
-  // Fetch only columns permitted by the database.
+  // Fetch balance from crash_demo_wallets.
   const fetchProfile = async (userId: string) => {
     setBalanceLoading(true);
 
     const { data, error } = await supabase
-      .from("profiles")
-      .select("id, balance")
-      .eq("id", userId)
+      .from("crash_demo_wallets")
+      .select("balance")
+      .eq("user_id", userId)
       .single();
 
     if (error) {
-      console.error("Could not fetch user balance:", error.message);
+      console.error("Could not fetch wallet balance:", error.message);
       setProfile(null);
       setBalanceLoading(false);
       return;
     }
 
-    setProfile(data as Profile);
+    setProfile({
+      id: userId,
+      balance: data.balance === null ? null : Number(data.balance),
+    });
+
     setBalanceLoading(false);
   };
 
@@ -110,7 +114,7 @@ export function Navbar() {
     };
   }, []);
 
-  // Logout.
+  // Logout and clear all local storage data.
   const handleLogout = async () => {
     setOpen(false);
 
@@ -121,8 +125,14 @@ export function Navbar() {
       return;
     }
 
+    // Clear all locally stored application data.
+    localStorage.clear();
+
     setUser(null);
     setProfile(null);
+
+    // Redirect to the landing page after successful logout.
+    window.location.href = "/";
   };
 
   const displayName =
@@ -283,6 +293,8 @@ export function Navbar() {
                         <ArrowUpFromLine className="size-4 text-muted-foreground" />
                         Withdraw
                       </button>
+
+                    
 
                       <div className="my-1 border-t border-border" />
 
