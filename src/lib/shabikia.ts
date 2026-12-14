@@ -53,6 +53,14 @@ const FIRST = [
   "Amina",
   "Dennis",
   "Grace",
+  "Jeff",
+  "Wekesa",
+  "Isaac",
+  "Alvin",
+  "Allan",
+  "Brenda",
+  "Mary",
+  "Ashley",
 ];
 
 const LAST = "MKTWSJANOPBLCDEG".split("");

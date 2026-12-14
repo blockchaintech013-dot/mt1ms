@@ -70,6 +70,12 @@ export function WalletTransactionModal({
       return;
     }
 
+    // Minimum withdrawal is KSh 1,000
+    if (!isDeposit && numericAmount < 1000) {
+      setError("Minimum withdrawal amount is KSh 1,000.");
+      return;
+    }
+
     // Validate phone
     if (!/^254[17]\d{8}$/.test(normalizedPhone)) {
       setError("Enter a valid Kenyan phone number.");
@@ -91,19 +97,84 @@ export function WalletTransactionModal({
         );
       }
 
-      // Generate unique transaction reference
-      const reference = `${
-        isDeposit ? "DEP" : "WTH"
-      }-${crypto.randomUUID()}`;
+      // =====================================
+      // WITHDRAWAL: save request to Supabase
+      // =====================================
+      if (!isDeposit) {
+        // Check the authenticated user's demo wallet balance
+        const { data: wallet, error: walletError } = await supabase
+          .from("crash_demo_wallets")
+          .select("balance")
+          .eq("user_id", session.user.id)
+          .maybeSingle();
 
-      // Paywave STK Push endpoint.
-      // B2C endpoint remains unchanged.
-      const endpoint = isDeposit
-        ? "/api/stkpush"
-        : "/api/payments/b2c";
+        if (walletError) {
+          throw new Error("Unable to verify your wallet balance.");
+        }
 
-      // Send payment request
-      const response = await fetch(endpoint, {
+        if (!wallet) {
+          throw new Error("Your demo wallet was not found.");
+        }
+
+        const walletBalance = Number(wallet.balance);
+
+        if (!Number.isFinite(walletBalance) || walletBalance < 1000) {
+          throw new Error(
+            "Your wallet balance is below the minimum withdrawal requirement of KSh 1,000."
+          );
+        }
+
+        if (numericAmount > walletBalance) {
+          throw new Error(
+            `Insufficient wallet balance. Your available balance is KSh ${walletBalance.toLocaleString("en-KE")}.`
+          );
+        }
+
+        // Fetch the username associated with this authenticated user
+        const { data: profile, error: profileError } = await supabase
+          .from("profiles")
+          .select("username")
+          .eq("id", session.user.id)
+          .single();
+
+        if (profileError || !profile?.username) {
+          throw new Error("Unable to retrieve your account username.");
+        }
+
+        // Create a pending withdrawal request.
+        // The wallet balance is checked but is not deducted here.
+        const { error: withdrawalError } = await supabase
+          .from("withdrawals")
+          .insert({
+            user_id: session.user.id,
+            username: profile.username,
+            amount: numericAmount,
+            phone_number: normalizedPhone,
+            status: "pending",
+          });
+
+        if (withdrawalError) {
+          throw new Error(
+            withdrawalError.message ||
+            "Failed to submit withdrawal request."
+          );
+        }
+
+        setSuccess(
+          "Your withdrawal request has been submitted successfully.It will arrive shortly."
+        );
+
+        onSuccess?.();
+        return;
+      }
+
+      // =====================================
+      // DEPOSIT LOGIC - UNCHANGED
+      // =====================================
+
+      const reference = `DEP-${crypto.randomUUID()}`;
+
+      const response = await fetch("/api/stkpush", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -144,19 +215,11 @@ export function WalletTransactionModal({
       }
 
       // STK Push accepted
-      if (isDeposit) {
-        setSuccess(
-          result.message ||
-          result.detail ||
-          "Paywave STK Push request submitted. Check your phone and enter your M-Pesa PIN to complete the payment."
-        );
-      } else {
-        setSuccess(
-          result.message ||
-          result.detail ||
-          "Your withdrawal request has been submitted and is being processed."
-        );
-      }
+      setSuccess(
+        result.message ||
+        result.detail ||
+        "Paywave STK Push request submitted. Check your phone and enter your M-Pesa PIN to complete the payment."
+      );
 
       onSuccess?.();
 
@@ -258,7 +321,7 @@ export function WalletTransactionModal({
                 <input
                   id="transaction-amount"
                   type="number"
-                  min="1"
+                  min={isDeposit ? 1 : 1000}
                   step="1"
                   required
                   value={amount}
@@ -272,7 +335,7 @@ export function WalletTransactionModal({
               <p className="text-xs text-muted-foreground">
                 {isDeposit
                   ? "Enter the amount you want to deposit."
-                  : "Enter the amount you want to withdraw."}
+                  : "Minimum withdrawal is KSh 1,000. Your withdrawal cannot exceed your available wallet balance."}
               </p>
             </div>
 
@@ -367,7 +430,9 @@ export function WalletTransactionModal({
             <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
               <Wallet className="size-3.5" />
               <span>
-                Secure payments powered by Paywave Express
+                {isDeposit
+                  ? "Secure payments powered by Paywave Express"
+                  : "Withdrawal requests are subject to processing and approval."}
               </span>
             </div>
           </form>

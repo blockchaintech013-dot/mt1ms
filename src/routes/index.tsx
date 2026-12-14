@@ -73,9 +73,7 @@ function Index() {
                 </a>
               </div>
 
-              <p className="mt-5 text-xs text-white/60">
-                Interactive simulation · No real-money wagering
-              </p>
+            
             </div>
           </div>
         </section>
@@ -139,15 +137,15 @@ function Index() {
               <Step
                 number="03"
                 icon={<TrendingUp size={27} />}
-                title="Understand the Multiplier"
-                description="Learn how the displayed multiplier changes throughout a simulated round."
+                title="Shabikia a Bet"
+                description="Place a Shabiki bet and watch the multiplier changes throughout the round."
               />
 
               <Step
                 number="04"
                 icon={<PlayCircle size={27} />}
-                title="Explore Again"
-                description="Review another simulated round and compare how different flights progress."
+                title="Cashout"
+                description="Cashout before the flights crash."
               />
             </div>
           </div>

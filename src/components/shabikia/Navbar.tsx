@@ -8,6 +8,8 @@ import {
   ArrowUpFromLine,
   LogOut,
   UserRound,
+  LogIn,
+  UserPlus,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { supabase } from "@/lib/supabase";
@@ -58,6 +60,54 @@ export function Navbar() {
 
     setBalanceLoading(false);
   };
+
+  // Subscribe to realtime wallet balance changes.
+  useEffect(() => {
+    if (!user?.id) return;
+
+    const userId = user.id;
+
+    const channel = supabase
+      .channel(`navbar-wallet-${userId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "crash_demo_wallets",
+          filter: `user_id=eq.${userId}`,
+        },
+        (payload) => {
+          if (payload.eventType === "DELETE") {
+            setProfile(null);
+            return;
+          }
+
+          const newBalance = payload.new.balance;
+
+          setProfile({
+            id: userId,
+            balance:
+              newBalance === null ? null : Number(newBalance),
+          });
+
+          setBalanceLoading(false);
+        }
+      )
+      .subscribe((status) => {
+        if (status === "CHANNEL_ERROR") {
+          console.error("Wallet realtime subscription failed.");
+        }
+
+        if (status === "TIMED_OUT") {
+          console.error("Wallet realtime subscription timed out.");
+        }
+      });
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [user?.id]);
 
   // Load authenticated user and listen for auth changes.
   useEffect(() => {
@@ -174,21 +224,27 @@ export function Navbar() {
           ) : !user ? (
 
             /* Logged-out navigation */
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               <button
                 type="button"
                 onClick={() => setAuthMode("login")}
-                className="rounded-xl border border-border bg-card/70 px-4 py-2 text-sm font-semibold transition-colors hover:bg-secondary"
+                aria-label="Sign In"
+                title="Sign In"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card/70 px-2.5 py-2 text-xs font-semibold transition-colors hover:bg-secondary sm:rounded-xl sm:px-4 sm:text-sm"
               >
-                Sign In
+                <LogIn className="size-4 shrink-0" />
+                <span className="hidden sm:inline">Sign In</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setAuthMode("register")}
-                className="rounded-xl bg-primary px-4 py-2 text-sm font-bold text-primary-foreground transition-opacity hover:opacity-90"
+                aria-label="Create Account"
+                title="Create Account"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-2 text-xs font-bold text-primary-foreground transition-opacity hover:opacity-90 sm:rounded-xl sm:px-4 sm:text-sm"
               >
-                Create Account
+                <UserPlus className="size-4 shrink-0" />
+                <span className="hidden sm:inline">Create Account</span>
               </button>
             </div>
           ) : (
@@ -293,8 +349,6 @@ export function Navbar() {
                         <ArrowUpFromLine className="size-4 text-muted-foreground" />
                         Withdraw
                       </button>
-
-                    
 
                       <div className="my-1 border-t border-border" />
 
